@@ -386,10 +386,15 @@ class HistoryFiller:
                 self._queued.discard(f"{symbol}:1d")
             break
 
-        # 3) 盤後（>=16:40）日線增量（追蹤清單＋所有曾開過圖、DB 已有日線的永豐商品）
-        if (now.hour, now.minute) >= (16, 40) and self._last_daily != today:
-            self._last_daily = today
+        # 3) 盤後（>=16:40）日線增量（追蹤清單＋所有曾開過圖、DB 已有日線的永豐商品）；
+        #    FinMind 尚未發布今日日線時每小時重試，直到今日 K 棒入庫或 meta 判定完成
+        slot = f"{today}:{now.hour}"
+        if (now.hour, now.minute) >= (16, 40) and self._last_daily != slot:
+            self._last_daily = slot
             for symbol in self._tracked("bars_1d"):
+                rows = self.store.get_1d(symbol)
+                if rows and rows[-1]["date"] == today:
+                    continue
                 try:
                     await asyncio.to_thread(self._daily_step, symbol)
                 except Exception as exc:  # noqa: BLE001
@@ -426,10 +431,12 @@ class HistoryFiller:
 
     def _daily_step(self, symbol: str, force: bool = False) -> int:
         key = f"daily:{symbol}"
-        today = datetime.now(TAIPEI).date()
+        now = datetime.now(TAIPEI)
+        today = now.date()
+        today_iso = today.isoformat()
         if force or self.store.meta_get(key) is None:
-            n = fetch_daily(self.store, self.instr, symbol, DAILY_START, today.isoformat())
-            self.store.meta_set(key, today.isoformat())
+            n = fetch_daily(self.store, self.instr, symbol, DAILY_START, today_iso)
+            self.store.meta_set(key, today_iso)
             print(f"[history] {symbol} 日線回補 {n} 筆", flush=True)
             return n
         n = fetch_daily(
@@ -437,11 +444,23 @@ class HistoryFiller:
             self.instr,
             symbol,
             (today - timedelta(days=10)).isoformat(),
-            today.isoformat(),
+            today_iso,
         )
-        self.store.meta_set(key, today.isoformat())
+        rows = self.store.get_1d(symbol)
+        last = rows[-1]["date"] if rows else ""
+        gap = (today - date.fromisoformat(last)).days if last else 999
+        if (
+            last == today_iso  # 今日 K 棒已入庫
+            or now.weekday() >= 5  # 週末不開盤
+            or (now.hour, now.minute) < (16, 40)  # 尚未收盤，今日資料本來就還沒有
+            or gap > 5  # 資料停在多日前（停牌／無此商品）→ 不再重試
+        ):
+            self.store.meta_set(key, today_iso)
+        else:
+            # 盤後但 FinMind 尚未發布今日日線：meta 留在最新資料日，稍後排程或下次開圖會再補
+            self.store.meta_set(key, last or today_iso)
         if n:
-            print(f"[history] {symbol} 日線增量 {n} 筆", flush=True)
+            print(f"[history] {symbol} 日線增量 {n} 筆（最新 {last}）", flush=True)
         return n
 
 
