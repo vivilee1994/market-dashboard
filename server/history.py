@@ -288,7 +288,8 @@ class HistoryFiller:
                 return None
             return "1m", days or DEFAULT_M1_DAYS
         if unit in ("d", "w", "M"):
-            if self.store.meta_get(f"daily:{symbol}") is not None:
+            today = datetime.now(TAIPEI).date().isoformat()
+            if self.store.meta_get(f"daily:{symbol}") == today:
                 return None
             return "1d", None
         return None
@@ -385,12 +386,10 @@ class HistoryFiller:
                 self._queued.discard(f"{symbol}:1d")
             break
 
-        # 3) 盤後（>=16:40）日線增量
+        # 3) 盤後（>=16:40）日線增量（追蹤清單＋所有曾開過圖、DB 已有日線的永豐商品）
         if (now.hour, now.minute) >= (16, 40) and self._last_daily != today:
             self._last_daily = today
-            for symbol, _src in self.store.watchlist():
-                if self.instr.source(symbol) != "shioaji":
-                    continue
+            for symbol in self._tracked("bars_1d"):
                 try:
                     await asyncio.to_thread(self._daily_step, symbol)
                 except Exception as exc:  # noqa: BLE001
@@ -400,13 +399,22 @@ class HistoryFiller:
         if (5, 5) <= (now.hour, now.minute) <= (8, 0) and self._last_1m != today:
             self._last_1m = today
             if shioaji_client.is_ready():
-                for symbol, _src in self.store.watchlist():
-                    if self.instr.source(symbol) != "shioaji":
-                        continue
+                for symbol in self._tracked("bars_1m"):
                     try:
                         await asyncio.to_thread(backfill_1m, self.store, symbol, 5, 3, False)
                     except Exception as exc:  # noqa: BLE001
                         print(f"[history] {symbol} 1m 增量失敗: {exc}", flush=True)
+
+    def _tracked(self, table: str) -> list[str]:
+        """背景更新對象：watchlist ∪ DB 已有資料的商品，僅永豐商品。"""
+        out: list[str] = []
+        for symbol, _src in self.store.watchlist():
+            if symbol not in out:
+                out.append(symbol)
+        for symbol in self.store.symbols_with_bars(table):
+            if symbol not in out:
+                out.append(symbol)
+        return [s for s in out if self.instr.source(s) == "shioaji"]
 
     def _run_job(self, symbol: str, timeframe: str, days: Optional[int]) -> None:
         _n, unit = parse_timeframe(timeframe)
@@ -414,8 +422,7 @@ class HistoryFiller:
             res = backfill_1m(self.store, symbol, days or DEFAULT_M1_DAYS, MAX_KBARS_PER_RUN, True)
             print(f"[history] {symbol} 1m 補齊 {res['bars']} 根/{res['requests']} 次", flush=True)
         else:
-            n = self._daily_step(symbol, force=True)
-            print(f"[history] {symbol} 日線補齊 {n} 筆", flush=True)
+            self._daily_step(symbol)
 
     def _daily_step(self, symbol: str, force: bool = False) -> int:
         key = f"daily:{symbol}"
@@ -425,13 +432,17 @@ class HistoryFiller:
             self.store.meta_set(key, today.isoformat())
             print(f"[history] {symbol} 日線回補 {n} 筆", flush=True)
             return n
-        return fetch_daily(
+        n = fetch_daily(
             self.store,
             self.instr,
             symbol,
             (today - timedelta(days=10)).isoformat(),
             today.isoformat(),
         )
+        self.store.meta_set(key, today.isoformat())
+        if n:
+            print(f"[history] {symbol} 日線增量 {n} 筆", flush=True)
+        return n
 
 
 # ---------------------------------------------------------------------------

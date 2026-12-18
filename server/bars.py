@@ -164,6 +164,14 @@ class BarStore:
             rows = self._conn.execute("SELECT symbol, source FROM watchlist ORDER BY added_at").fetchall()
         return [(r[0], r[1] or "") for r in rows]
 
+    def symbols_with_bars(self, table: str) -> list[str]:
+        """已有資料的商品（使用者曾開過圖的），供背景增量更新。table 僅限 bars_1m / bars_1d。"""
+        if table not in ("bars_1m", "bars_1d"):
+            raise ValueError(table)
+        with self._lock:
+            rows = self._conn.execute(f"SELECT DISTINCT symbol FROM {table}").fetchall()
+        return [r[0] for r in rows]
+
     def log_usage(self, action: str, usage: dict[str, Any], note: str = "") -> None:
         with self._lock, self._conn:
             self._conn.execute(
