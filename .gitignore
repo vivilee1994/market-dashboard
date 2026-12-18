@@ -1,0 +1,13 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+shioaji.log
+.DS_Store
+.vscode/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/binance_symbols.json
+node_modules/
+frontend/dist/

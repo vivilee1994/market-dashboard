@@ -1,0 +1,394 @@
+"""SQLite K 線儲存、即時 1m BarBuilder、多週期聚合。"""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import threading
+import time
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Iterable, Optional
+from zoneinfo import ZoneInfo
+
+_UNIT_MS = {"s": 1000, "m": 60_000, "h": 3_600_000, "d": 86_400_000}
+_TF_RE = re.compile(r"^(\d+)([smhdwM])$")
+
+
+def parse_timeframe(tf: str) -> tuple[int, str]:
+    m = _TF_RE.match(tf or "")
+    if not m:
+        raise ValueError(f"不支援的週期 {tf!r}")
+    return int(m.group(1)), m.group(2)
+
+
+def _date_start_ms(day: str, tz_name: str) -> int:
+    d = date.fromisoformat(day)
+    tz = ZoneInfo(tz_name)
+    return int(datetime(d.year, d.month, d.day, tzinfo=tz).timestamp() * 1000)
+
+
+class BarStore:
+    def __init__(self, path: str | Path) -> None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(path), check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock, self._conn:
+            self._conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS bars_1m(
+                    symbol TEXT NOT NULL, ts INTEGER NOT NULL,
+                    open REAL, high REAL, low REAL, close REAL, volume INTEGER,
+                    PRIMARY KEY(symbol, ts)
+                );
+                CREATE TABLE IF NOT EXISTS bars_1d(
+                    symbol TEXT NOT NULL, date TEXT NOT NULL,
+                    open REAL, high REAL, low REAL, close REAL, volume INTEGER, source TEXT,
+                    PRIMARY KEY(symbol, date)
+                );
+                CREATE TABLE IF NOT EXISTS fetched_days(
+                    symbol TEXT NOT NULL, tf TEXT NOT NULL, day TEXT NOT NULL,
+                    PRIMARY KEY(symbol, tf, day)
+                );
+                CREATE TABLE IF NOT EXISTS watchlist(symbol TEXT PRIMARY KEY, source TEXT, added_at TEXT);
+                CREATE TABLE IF NOT EXISTS usage_log(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, action TEXT,
+                    bytes INTEGER, limit_bytes INTEGER, remaining_bytes INTEGER, note TEXT
+                );
+                CREATE TABLE IF NOT EXISTS rollover(
+                    symbol TEXT NOT NULL, date TEXT NOT NULL, target_code TEXT,
+                    PRIMARY KEY(symbol, date)
+                );
+                CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+                """
+            )
+
+    # --- 1m / 1d 寫入 -------------------------------------------------------
+
+    def upsert_1m(self, symbol: str, rows: Iterable[tuple[int, float, float, float, float, int]]) -> None:
+        data = [(symbol, *row) for row in rows]
+        if not data:
+            return
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "INSERT INTO bars_1m(symbol, ts, open, high, low, close, volume) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(symbol, ts) DO UPDATE SET open=excluded.open, high=excluded.high, "
+                "low=excluded.low, close=excluded.close, volume=excluded.volume",
+                data,
+            )
+
+    def upsert_1d(self, symbol: str, rows: Iterable[dict[str, Any]]) -> None:
+        data = [
+            (
+                symbol,
+                r["date"],
+                float(r["open"]),
+                float(r["high"]),
+                float(r["low"]),
+                float(r["close"]),
+                int(r.get("volume") or 0),
+                r.get("source") or "",
+            )
+            for r in rows
+        ]
+        if not data:
+            return
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "INSERT INTO bars_1d(symbol, date, open, high, low, close, volume, source) VALUES(?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(symbol, date) DO UPDATE SET open=excluded.open, high=excluded.high, "
+                "low=excluded.low, close=excluded.close, volume=excluded.volume, source=excluded.source",
+                data,
+            )
+
+    # --- 讀取 --------------------------------------------------------------
+
+    def get_1m(
+        self, symbol: str, end_ms: Optional[int] = None, start_ms: Optional[int] = None
+    ) -> list[tuple[int, float, float, float, float, int]]:
+        sql = "SELECT ts, open, high, low, close, volume FROM bars_1m WHERE symbol=?"
+        args: list[Any] = [symbol]
+        if start_ms is not None:
+            sql += " AND ts>=?"
+            args.append(int(start_ms))
+        if end_ms is not None:
+            sql += " AND ts<=?"
+            args.append(int(end_ms))
+        sql += " ORDER BY ts ASC"
+        with self._lock:
+            return self._conn.execute(sql, args).fetchall()
+
+    def get_1d(self, symbol: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT date, open, high, low, close, volume, source FROM bars_1d WHERE symbol=? ORDER BY date ASC",
+                (symbol,),
+            ).fetchall()
+        return [
+            {"date": r[0], "open": r[1], "high": r[2], "low": r[3], "close": r[4], "volume": r[5], "source": r[6]}
+            for r in rows
+        ]
+
+    # --- 覆蓋範圍 / 追蹤清單 / 記錄 ------------------------------------------
+
+    def mark_days(self, symbol: str, tf: str, days: Iterable[str]) -> None:
+        data = [(symbol, tf, d) for d in days]
+        if not data:
+            return
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO fetched_days(symbol, tf, day) VALUES(?,?,?)", data
+            )
+
+    def fetched_days(self, symbol: str, tf: str) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT day FROM fetched_days WHERE symbol=? AND tf=?", (symbol, tf)
+            ).fetchall()
+        return {r[0] for r in rows}
+
+    def watch(self, symbol: str, source: str = "") -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO watchlist(symbol, source, added_at) VALUES(?,?,?)",
+                (symbol, source, datetime.now().isoformat(timespec="seconds")),
+            )
+
+    def watchlist(self) -> list[tuple[str, str]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT symbol, source FROM watchlist ORDER BY added_at").fetchall()
+        return [(r[0], r[1] or "") for r in rows]
+
+    def log_usage(self, action: str, usage: dict[str, Any], note: str = "") -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO usage_log(at, action, bytes, limit_bytes, remaining_bytes, note) VALUES(?,?,?,?,?,?)",
+                (
+                    datetime.now().isoformat(timespec="seconds"),
+                    action,
+                    int(usage.get("bytes", 0)),
+                    int(usage.get("limit_bytes", 0)),
+                    int(usage.get("remaining_bytes", 0)),
+                    note,
+                ),
+            )
+
+    def record_rollover(self, symbol: str, day: str, target_code: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO rollover(symbol, date, target_code) VALUES(?,?,?) "
+                "ON CONFLICT(symbol, date) DO UPDATE SET target_code=excluded.target_code",
+                (symbol, day, target_code),
+            )
+
+    def meta_get(self, key: str) -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def meta_set(self, key: str, value: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO meta(key, value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+
+
+class BarBuilder:
+    """把 Tick 聚合成 1m K（記憶體中 + 節流寫入 SQLite）。"""
+
+    def __init__(self, store: BarStore) -> None:
+        self.store = store
+        self.cur: dict[str, dict[str, Any]] = {}
+        self._flushed: dict[str, float] = {}
+
+    def _persist(self, symbol: str, bar: dict[str, Any]) -> None:
+        self.store.upsert_1m(
+            symbol,
+            [(bar["time"], bar["open"], bar["high"], bar["low"], bar["close"], int(bar["volume"]))],
+        )
+        self._flushed[symbol] = time.time()
+
+    def on_tick(
+        self, symbol: str, ts_ms: int, price: float, volume: int
+    ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+        """回傳 (目前這根 1m bar, 剛收盤的上一根 bar)。"""
+        bucket = ts_ms - ts_ms % 60_000
+        bar = self.cur.get(symbol)
+        closed: Optional[dict[str, Any]] = None
+        if bar is None or bucket > bar["time"]:
+            if bar is not None:
+                closed = bar
+                self._persist(symbol, bar)
+            bar = {
+                "time": bucket,
+                "open": price,
+                "high": price,
+                "low": price,
+                "close": price,
+                "volume": int(volume),
+            }
+            self.cur[symbol] = bar
+        elif bucket == bar["time"]:
+            bar["high"] = max(bar["high"], price)
+            bar["low"] = min(bar["low"], price)
+            bar["close"] = price
+            bar["volume"] += int(volume)
+        else:
+            return None, None  # 亂序 / 重播
+        if closed is not None or time.time() - self._flushed.get(symbol, 0) >= 1.0:
+            self._persist(symbol, bar)
+        return bar, closed
+
+    def on_bar_1m(self, symbol: str, bar: dict[str, Any], closed: bool) -> None:
+        """外部已聚合好的 1m K（例如幣安 kline）直接寫入。"""
+        self.cur[symbol] = dict(bar)
+        if closed or time.time() - self._flushed.get(symbol, 0) >= 1.0:
+            self._persist(symbol, bar)
+
+
+def merge_minutes(minutes: dict[int, dict[str, Any]], bucket: int) -> Optional[dict[str, Any]]:
+    if not minutes:
+        return None
+    first = minutes[min(minutes)]
+    last = minutes[max(minutes)]
+    return {
+        "time": bucket,
+        "open": first["open"],
+        "high": max(m["high"] for m in minutes.values()),
+        "low": min(m["low"] for m in minutes.values()),
+        "close": last["close"],
+        "volume": sum(m["volume"] for m in minutes.values()),
+    }
+
+
+def _aggregate_1m(
+    rows: list[tuple[int, float, float, float, float, int]], tf_ms: int
+) -> list[dict[str, Any]]:
+    agg: dict[int, dict[str, Any]] = {}
+    for ts, o, h, l, c, v in rows:
+        bucket = ts - ts % tf_ms
+        cur = agg.get(bucket)
+        if cur is None:
+            agg[bucket] = {"time": bucket, "open": o, "high": h, "low": l, "close": c, "volume": v or 0}
+        else:
+            cur["high"] = max(cur["high"], h)
+            cur["low"] = min(cur["low"], l)
+            cur["close"] = c
+            cur["volume"] += v or 0
+    return [agg[k] for k in sorted(agg)]
+
+
+def _daily_bucket_key(day: date, n: int, unit: str) -> date:
+    if unit == "w":
+        iso = day.isocalendar()
+        return date.fromisocalendar(iso[0], iso[1], 1)
+    if unit == "M":
+        return date(day.year, day.month, 1)
+    # n 天一根
+    idx = day.toordinal() // max(n, 1)
+    return date.fromordinal(idx * max(n, 1))
+
+
+def _aggregate_daily(
+    rows: list[dict[str, Any]], timeframe: str, tz_name: str
+) -> list[dict[str, Any]]:
+    n, unit = parse_timeframe(timeframe)
+    if unit == "d" and n == 1:
+        return [
+            {
+                "time": _date_start_ms(r["date"], tz_name),
+                "open": r["open"],
+                "high": r["high"],
+                "low": r["low"],
+                "close": r["close"],
+                "volume": r["volume"],
+            }
+            for r in rows
+        ]
+    agg: dict[date, dict[str, Any]] = {}
+    for r in rows:
+        day = date.fromisoformat(r["date"])
+        key = _daily_bucket_key(day, n, unit)
+        cur = agg.get(key)
+        if cur is None:
+            agg[key] = {
+                "time": int(datetime(key.year, key.month, key.day, tzinfo=ZoneInfo(tz_name)).timestamp() * 1000),
+                "open": r["open"],
+                "high": r["high"],
+                "low": r["low"],
+                "close": r["close"],
+                "volume": r["volume"],
+            }
+        else:
+            cur["high"] = max(cur["high"], r["high"])
+            cur["low"] = min(cur["low"], r["low"])
+            cur["close"] = r["close"]
+            cur["volume"] += r["volume"]
+    return [agg[k] for k in sorted(agg)]
+
+
+def get_bars(
+    store: BarStore,
+    symbol: str,
+    timeframe: str,
+    count_back: int = 500,
+    before_ms: Optional[int] = None,
+    start_ms: Optional[int] = None,
+    end_ms: Optional[int] = None,
+    tz_name: str = "Asia/Taipei",
+) -> list[dict[str, Any]]:
+    """回傳 [{time, open, high, low, close, volume}]，時間升冪。"""
+    n, unit = parse_timeframe(timeframe)
+    if unit in ("s",):
+        raise ValueError(f"不支援的週期 {timeframe!r}")
+    if unit in ("m", "h"):
+        tf_ms = n * _UNIT_MS[unit]
+        end_ts = before_ms - 1 if before_ms is not None else end_ms
+        if end_ts is None:
+            end_ts = int(time.time() * 1000)
+        lower = None
+        if count_back and count_back > 0:
+            lower = end_ts - max(count_back * tf_ms * 4, tf_ms * 4)
+            if start_ms is not None:
+                lower = max(lower, start_ms)
+        elif start_ms is not None:
+            lower = start_ms
+        q_lower = max(lower, start_ms) if (lower is not None and start_ms is not None) else (lower if lower is not None else start_ms)
+        rows = store.get_1m(symbol, end_ms=end_ts, start_ms=q_lower)
+        bars = _aggregate_1m(rows, tf_ms)
+        # 若視窗估太小導致不足 countBack，且更早還有資料 → 重抓全部
+        if count_back and count_back > 0 and len(bars) < count_back and lower is not None and start_ms is None:
+            rows = store.get_1m(symbol, end_ms=end_ts)
+            bars = _aggregate_1m(rows, tf_ms)
+        if before_ms is not None:
+            bars = [b for b in bars if b["time"] < before_ms]
+        if start_ms is not None:
+            bars = [b for b in bars if b["time"] >= start_ms]
+        if end_ms is not None:
+            bars = [b for b in bars if b["time"] <= end_ms]
+        if count_back and count_back > 0:
+            bars = bars[-count_back:]
+        return bars
+
+    if unit in ("d", "w", "M"):
+        rows = store.get_1d(symbol)
+        bars = _aggregate_daily(rows, timeframe, tz_name)
+        if before_ms is not None:
+            bars = [b for b in bars if b["time"] < before_ms]
+        if start_ms is not None:
+            bars = [b for b in bars if b["time"] >= start_ms]
+        if end_ms is not None:
+            bars = [b for b in bars if b["time"] <= end_ms]
+        if count_back and count_back > 0:
+            bars = bars[-count_back:]
+        return bars
+
+    raise ValueError(f"不支援的週期 {timeframe!r}")
+
+

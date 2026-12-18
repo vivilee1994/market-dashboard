@@ -1,0 +1,7 @@
+fastapi==0.168.2
+uvicorn==0.58.0
+websockets==17.4
+python-dotenv==1.2.4
+shioaji==1.8.1
+pandas==2.3.3
+pyarrow==26.0.1
