@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import threading
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -113,8 +114,12 @@ def futures_daily_from_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def stock_daily_from_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for r in rows:
+        # FinMind TaiwanStockPrice 欄位是小寫 open/max/min/close（舊格式大寫 Open/Max/Min/Close）
         try:
-            o, h, l, c = float(r["Open"]), float(r["Max"]), float(r["Min"]), float(r["Close"])
+            o = float(r["Open"] if r.get("Open") is not None else r["open"])
+            h = float(r["Max"] if r.get("Max") is not None else r["max"])
+            l = float(r["Min"] if r.get("Min") is not None else r["min"])
+            c = float(r["Close"] if r.get("Close") is not None else r["close"])
         except (KeyError, TypeError, ValueError):
             continue
         if o <= 0 or c <= 0:
@@ -258,6 +263,7 @@ class HistoryFiller:
         self._last_1m: Optional[str] = None
         self._wake = asyncio.Event()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._ensure_lock = threading.Lock()
 
     def _notify(self) -> None:
         """立刻喚醒主迴圈（request 可能來自 threadpool 執行緒）。"""
@@ -265,6 +271,44 @@ class HistoryFiller:
             self._loop.call_soon_threadsafe(self._wake.set)
 
     # --- 排入需求 -----------------------------------------------------------
+
+    def _plan(self, symbol: str, timeframe: str, days: Optional[int]) -> Optional[tuple[str, Optional[int]]]:
+        """判斷此商品此週期是否需要回補永豐歷史；回傳 ('1m'|'1d', 天數)，不需回補回 None。"""
+        src = self.instr.source(symbol)
+        if src is None or src == "binance":
+            return None
+        try:
+            _n, unit = parse_timeframe(timeframe)
+        except ValueError:
+            return None
+        if unit in ("m", "h"):
+            today = datetime.now(TAIPEI).date()
+            recent = {(today - timedelta(days=k)).isoformat() for k in (1, 2)}
+            if recent.issubset(self.store.fetched_days(symbol, "1m")):
+                return None
+            return "1m", days or DEFAULT_M1_DAYS
+        if unit in ("d", "w", "M"):
+            if self.store.meta_get(f"daily:{symbol}") is not None:
+                return None
+            return "1d", None
+        return None
+
+    def ensure_now(self, symbol: str, timeframe: str, days: Optional[int] = None) -> bool:
+        """同步版 request（/bars 用）：缺歷史就立刻補，讓第一次開啟的商品不會空白。
+
+        日線走 FinMind（不花永豐流量）；分鐘線走永豐 kbars（30 天 1 次請求，含流量保護）。
+        回傳是否有真的去補。
+        """
+        with self._ensure_lock:
+            plan = self._plan(symbol, timeframe, days)
+            if plan is None or self.instr.source(symbol) != "shioaji":
+                return False
+            try:
+                self._run_job(symbol, timeframe, plan[1])
+                return True
+            except Exception as exc:  # noqa: BLE001 — 補不到就讓排程器稍後重試
+                print(f"[history] {symbol} {timeframe} 即時回補失敗: {exc}", flush=True)
+                return False
 
     def request(self, symbol: str, timeframe: str, days: Optional[int] = None) -> None:
         """由 /bars 或 WS 連線呼叫（必須在 event loop 執行緒）。"""
@@ -278,28 +322,14 @@ class HistoryFiller:
             self._binance_pending.add(symbol)
             self._notify()
             return
-        try:
-            _n, unit = parse_timeframe(timeframe)
-        except ValueError:
+        plan = self._plan(symbol, timeframe, days)
+        if plan is None:
             return
-        if unit in ("m", "h"):
-            today = datetime.now(TAIPEI).date()
-            recent = {(today - timedelta(days=k)).isoformat() for k in (1, 2)}
-            if recent.issubset(self.store.fetched_days(symbol, "1m")):
-                return
-            key = f"{symbol}:1m"
-            job_days = days or DEFAULT_M1_DAYS
-        elif unit in ("d", "w", "M"):
-            if self.store.meta_get(f"daily:{symbol}") is not None:
-                return
-            key = f"{symbol}:1d"
-            job_days = None
-        else:
-            return
+        key = f"{symbol}:{plan[0]}"
         if key in self._queued:
             return
         self._queued.add(key)
-        self._pending.append((symbol, timeframe, job_days))
+        self._pending.append((symbol, timeframe, plan[1]))
         self._notify()
 
     @staticmethod
@@ -338,9 +368,14 @@ class HistoryFiller:
             except Exception as exc:  # noqa: BLE001
                 print(f"[binance] {symbol} 補歷史失敗: {exc}", flush=True)
 
-        # 2) 安靜時段：處理 UI 排入的永豐回補
-        if self._pending and self._allowed(now) and shioaji_client.is_ready():
-            symbol, timeframe, job_days = self._pending.pop(0)
+        # 2) 處理 UI 排入的回補：日線（FinMind，不花永豐流量）任何時候都補；
+        #    1m kbars 只在安靜時段且永豐已登入時補
+        kbar_ok = self._allowed(now) and shioaji_client.is_ready()
+        for idx, (symbol, timeframe, job_days) in enumerate(list(self._pending)):
+            unit = parse_timeframe(timeframe)[1]
+            if unit in ("m", "h") and not kbar_ok:
+                continue
+            self._pending.pop(idx)
             try:
                 await asyncio.to_thread(self._run_job, symbol, timeframe, job_days)
             except Exception as exc:  # noqa: BLE001
@@ -348,6 +383,7 @@ class HistoryFiller:
             finally:
                 self._queued.discard(f"{symbol}:1m")
                 self._queued.discard(f"{symbol}:1d")
+            break
 
         # 3) 盤後（>=16:40）日線增量
         if (now.hour, now.minute) >= (16, 40) and self._last_daily != today:

@@ -354,6 +354,18 @@ def get_bars_endpoint(
         end_ms=end,
         tz_name=str(info.get("timeZone") or "Asia/Taipei"),
     )
+    # 第一次開這檔商品（台股 / 股票期貨…）：DB 缺歷史就同步補一次，否則圖表會空白
+    if hub.filler is not None and hub.filler.ensure_now(symbol, timeframe):
+        bars = bars_mod.get_bars(
+            hub.store,
+            symbol,
+            timeframe,
+            count_back=countBack,
+            before_ms=before,
+            start_ms=start,
+            end_ms=end,
+            tz_name=str(info.get("timeZone") or "Asia/Taipei"),
+        )
     hub.request_history(symbol, timeframe)
     return {"symbol": symbol, "timeframe": timeframe, "bars": bars}
 
@@ -395,6 +407,9 @@ async def ws_market(ws: WebSocket, symbol: str = "TXFR1", timeframe: str = "1m")
         return
     sub = hub.add_subscriber(symbol, timeframe)
     await ws.send_json(hub.hello_message())
+    # 沒歷史就補一次（與 /bars 的同步回補共用鎖，不會重複打 API）
+    if hub.filler is not None:
+        await asyncio.to_thread(hub.filler.ensure_now, symbol, timeframe)
     # 重播該週期最近一根（讓重連後畫面立刻接上）
     with contextlib.suppress(Exception):
         recent = bars_mod.get_bars(
