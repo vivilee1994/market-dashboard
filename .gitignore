@@ -9,5 +9,7 @@ data/*.db
 data/*.db-wal
 data/*.db-shm
 data/binance_symbols.json
+data/app_state.json
+data/app_state.json.tmp
 node_modules/
 frontend/dist/

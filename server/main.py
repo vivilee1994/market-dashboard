@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import threading
 import time
 from collections import deque
@@ -27,6 +28,7 @@ from server.shioaji_client import (
     unsubscribe as shioaji_unsubscribe,
     usage as shioaji_usage,
 )
+from server.state_store import StateStore
 
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIST = ROOT / "frontend" / "dist"
@@ -34,6 +36,11 @@ DB_PATH = ROOT / "data" / "bars.db"
 RECENT_TICKS_MAX = 600
 UNSUBSCRIBE_GRACE_SECONDS = 45
 SHIOAJI_HEARTBEAT_SECONDS = 60
+STATE_PATH = ROOT / "data" / "app_state.json"
+STATE_KEY_MAX_LEN = 200
+STATE_VALUE_MAX_BYTES = 2 * 1024 * 1024
+# /ws/state 的連線佇列（畫圖 / 設定 / 外觀的即時同步）
+SYNC_SUBS: set["asyncio.Queue[dict[str, Any]]"] = set()
 
 
 @dataclass(eq=False)  # eq=False → 以物件身分計算 hash，可放入 set
@@ -306,6 +313,7 @@ async def lifespan(app: FastAPI):
         filler.request(symbol, "1m")
     app.state.hub = hub
     app.state.store = store
+    app.state.state_store = StateStore(STATE_PATH)
     tasks = [
         asyncio.create_task(filler.run(), name="history-filler"),
         asyncio.create_task(stream.run(), name="binance-stream"),
@@ -324,6 +332,26 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+def _sync_broadcast(message: dict[str, Any]) -> None:
+    """把狀態變更推給所有 /ws/state 連線（在事件圈上呼叫）。"""
+    for queue in list(SYNC_SUBS):
+        with contextlib.suppress(Exception):
+            queue.put_nowait(message)
+
+
+def _state_value_problem(key: str, value: Any) -> Optional[str]:
+    """檢查狀態文件；有問題回傳錯誤訊息（None 表示沒問題）。"""
+    if not key or len(key) > STATE_KEY_MAX_LEN:
+        return f"狀態鍵無效（長度需 1–{STATE_KEY_MAX_LEN}）"
+    try:
+        size = len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+    except (TypeError, ValueError) as exc:
+        return f"狀態值不是 JSON：{exc}"
+    if size > STATE_VALUE_MAX_BYTES:
+        return f"狀態文件過大（{size} bytes > {STATE_VALUE_MAX_BYTES}）"
+    return None
 
 
 @app.get("/bars")
@@ -395,6 +423,49 @@ def usage_endpoint() -> dict[str, Any]:
         return {"ready": True, "error": str(exc)}
 
 
+@app.get("/api/state")
+async def state_snapshot_endpoint() -> dict[str, Any]:
+    """全部同步文件（初始快照）：{docs: {key: {value, rev, updatedAt, by}}}"""
+    store: StateStore = app.state.state_store
+    docs = await asyncio.to_thread(store.snapshot)
+    return {"docs": docs, "serverTime": int(time.time() * 1000)}
+
+
+@app.put("/api/state/{key:path}")
+async def state_put_endpoint(key: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """寫入一份文件（整份覆蓋、最後寫入者贏）；有變更就推播其他裝置。"""
+    store: StateStore = app.state.state_store
+    if "value" not in payload:
+        raise HTTPException(status_code=400, detail="缺少 value")
+    value = payload.get("value")
+    by = str(payload.get("by") or "")
+    problem = _state_value_problem(key, value)
+    if problem is not None:
+        raise HTTPException(status_code=413 if "過大" in problem else 400, detail=problem)
+    doc, changed = await asyncio.to_thread(store.put, key, value, by)
+    if changed:
+        _sync_broadcast(
+            {
+                "type": "state",
+                "key": key,
+                "rev": doc["rev"],
+                "updatedAt": doc["updatedAt"],
+                "value": doc["value"],
+                "origin": by,
+            }
+        )
+    return {"key": key, **doc, "changed": changed}
+
+
+@app.delete("/api/state/{key:path}")
+async def state_delete_endpoint(key: str, by: str = Query("")) -> dict[str, Any]:
+    store: StateStore = app.state.state_store
+    doc = await asyncio.to_thread(store.delete, key)
+    if doc is not None:
+        _sync_broadcast({"type": "delete", "key": key, "origin": by})
+    return {"key": key, "deleted": doc is not None}
+
+
 @app.websocket("/ws/market")
 async def ws_market(ws: WebSocket, symbol: str = "TXFR1", timeframe: str = "1m") -> None:
     hub: MarketHub = ws.app.state.hub
@@ -435,6 +506,69 @@ async def ws_market(ws: WebSocket, symbol: str = "TXFR1", timeframe: str = "1m")
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await sender
         hub.remove_subscriber(sub)
+
+
+@app.websocket("/ws/state")
+async def ws_state(ws: WebSocket, client: str = "") -> None:
+    """狀態同步通道：收 {type:'put'|'delete'}，其他裝置有變更就推 {type:'state'|'delete'}。"""
+    store: StateStore = ws.app.state.state_store
+    await ws.accept()
+    queue: "asyncio.Queue[dict[str, Any]]" = asyncio.Queue(maxsize=2000)
+    SYNC_SUBS.add(queue)
+    queue.put_nowait({"type": "hello", "serverTime": int(time.time() * 1000)})
+
+    async def pump() -> None:
+        while True:
+            await ws.send_json(await queue.get())
+
+    sender = asyncio.create_task(pump())
+    try:
+        while True:
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            kind = msg.get("type")
+            if kind == "ping":
+                with contextlib.suppress(Exception):
+                    queue.put_nowait({"type": "pong", "serverTime": int(time.time() * 1000)})
+            elif kind == "put":
+                key = str(msg.get("key") or "")
+                value = msg.get("value")
+                problem = _state_value_problem(key, value)
+                if problem is not None:
+                    with contextlib.suppress(Exception):
+                        queue.put_nowait({"type": "error", "key": key, "message": problem})
+                    continue
+                doc, changed = await asyncio.to_thread(store.put, key, value, client)
+                if changed:
+                    _sync_broadcast(
+                        {
+                            "type": "state",
+                            "key": key,
+                            "rev": doc["rev"],
+                            "updatedAt": doc["updatedAt"],
+                            "value": doc["value"],
+                            "origin": client,
+                        }
+                    )
+            elif kind == "delete":
+                key = str(msg.get("key") or "")
+                if not key:
+                    continue
+                doc = await asyncio.to_thread(store.delete, key)
+                if doc is not None:
+                    _sync_broadcast({"type": "delete", "key": key, "origin": client})
+    except WebSocketDisconnect:
+        pass
+    finally:
+        sender.cancel()
+        SYNC_SUBS.discard(queue)
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await sender
 
 
 if FRONTEND_DIST.exists():
