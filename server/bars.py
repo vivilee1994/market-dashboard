@@ -14,6 +14,15 @@ from zoneinfo import ZoneInfo
 _UNIT_MS = {"s": 1000, "m": 60_000, "h": 3_600_000, "d": 86_400_000}
 _TF_RE = re.compile(r"^(\d+)([smhdwM])$")
 
+# 期貨交易時段（台北時間，分鐘）：日盤 08:45~13:45、夜盤 15:00~隔日 05:00。
+# 判斷時邊界放寬（08:00~14:59 算日盤、15:00~05:00 算夜盤），吸掉 08:44 / 13:45 / 05:00 這種邊界 bar。
+_FUT_DAY_START_MIN = 8 * 60
+_FUT_DAY_END_MIN = 14 * 60 + 59
+_FUT_NIGHT_START_MIN = 15 * 60
+_FUT_NIGHT_END_MIN = 5 * 60
+FUTURES_DAY_MIN_BARS = 250   # 日盤正常約 300 根 1m；低於此視為 1m 不完整
+FUTURES_NIGHT_MIN_BARS = 700  # 夜盤 15:00~05:00 正常 840 根（實測 811~840）；低於此視為夜盤缺資料
+
 
 def parse_timeframe(tf: str) -> tuple[int, str]:
     m = _TF_RE.match(tf or "")
@@ -122,6 +131,12 @@ class BarStore:
         sql += " ORDER BY ts ASC"
         with self._lock:
             return self._conn.execute(sql, args).fetchall()
+
+    def first_ts_1m(self, symbol: str) -> Optional[int]:
+        """此商品最早的 1m 時間（ms）；沒有資料回 None。"""
+        with self._lock:
+            row = self._conn.execute("SELECT MIN(ts) FROM bars_1m WHERE symbol=?", (symbol,)).fetchone()
+        return int(row[0]) if row and row[0] is not None else None
 
     def get_1d(self, symbol: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -292,6 +307,135 @@ def _aggregate_1m(
     return [agg[k] for k in sorted(agg)]
 
 
+def is_futures_continuous(symbol: str) -> bool:
+    """永豐期貨連續合約代碼（TXFR1 / MXFR1 / TMFR1 / 股期 CDFR1…）：有日盤＋夜盤兩個時段。"""
+    s = (symbol or "").upper()
+    return s.endswith("R1") or s.endswith("R2")
+
+
+def _trading_day_of(ts_ms: int, tz_name: str = "Asia/Taipei") -> tuple[date, bool]:
+    """1m bar 的起始時間 → (所屬期貨交易日, 是否日盤 bar)。
+
+    夜盤（15:00 起算，到隔日 05:00）歸下一個平日；週五夜盤（含週六凌晨）歸週一。
+    """
+    local = datetime.fromtimestamp(ts_ms / 1000, ZoneInfo(tz_name))
+    hm = local.hour * 60 + local.minute
+    if _FUT_DAY_START_MIN <= hm <= _FUT_DAY_END_MIN:
+        return local.date(), True
+    if hm >= _FUT_NIGHT_START_MIN:
+        anchor = local.date()
+    elif hm <= _FUT_NIGHT_END_MIN:
+        anchor = local.date() - timedelta(days=1)
+    else:
+        return local.date(), False  # 05:00~08:00 沒盤，保守歸當日
+    tday = anchor + timedelta(days=1)
+    while tday.weekday() >= 5:
+        tday += timedelta(days=1)
+    return tday, False
+
+
+def trading_day_start_ms(ts_ms: int, tz_name: str = "Asia/Taipei") -> int:
+    """1m bar 時間 → 所屬交易日的日 K 時間鍵（該交易日 00:00 台北時間的 ms）。"""
+    tday, _is_day = _trading_day_of(ts_ms, tz_name)
+    return _date_start_ms(tday.isoformat(), tz_name)
+
+
+def daily_from_1m(
+    rows: list[tuple[int, float, float, float, float, int]], tz_name: str = "Asia/Taipei"
+) -> list[dict[str, Any]]:
+    """把期貨 1m 聚合成「全時段」日 K（夜盤 15:00~05:00 併入下一個交易日，日盤 08:45~13:45 為當日）。
+
+    rows 依 ts 升冪；回傳 [{date, open, high, low, close, volume, day_bars, night_bars}]（依日期升冪）。
+    """
+    agg: dict[date, dict[str, Any]] = {}
+    for ts, o, h, l, c, v in rows:
+        tday, is_day = _trading_day_of(ts, tz_name)
+        cur = agg.get(tday)
+        if cur is None:
+            cur = agg[tday] = {
+                "date": tday.isoformat(),
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "volume": 0,
+                "day_bars": 0,
+                "night_bars": 0,
+                "_first_ts": ts,
+                "_last_ts": ts,
+            }
+        else:
+            cur["high"] = max(cur["high"], h)
+            cur["low"] = min(cur["low"], l)
+            if ts < cur["_first_ts"]:
+                cur["_first_ts"] = ts
+                cur["open"] = o
+            if ts >= cur["_last_ts"]:
+                cur["_last_ts"] = ts
+                cur["close"] = c
+        cur["volume"] += int(v or 0)
+        if is_day:
+            cur["day_bars"] += 1
+        else:
+            cur["night_bars"] += 1
+    # 只有夜盤的日子（例如隔天是假日：夜盤有成交卻沒有日盤）→ 併入下一個真的有日盤的交易日；
+    # 後面沒有日盤了（＝目前成形中的夜盤）就自己一根。
+    day_dates = [d for d in sorted(agg) if agg[d]["day_bars"] >= FUTURES_DAY_MIN_BARS]
+    for d in sorted(agg):
+        row = agg.get(d)
+        if row is None or row["day_bars"] > 0:
+            continue
+        nxt = next((x for x in day_dates if x > d), None)
+        if nxt is None:
+            continue
+        target = agg[nxt]
+        if row["_first_ts"] < target["_first_ts"]:
+            target["_first_ts"] = row["_first_ts"]
+            target["open"] = row["open"]
+        target["high"] = max(target["high"], row["high"])
+        target["low"] = min(target["low"], row["low"])
+        target["volume"] += row["volume"]
+        target["night_bars"] += row["night_bars"]
+        agg.pop(d)
+    out: list[dict[str, Any]] = []
+    for tday in sorted(agg):
+        row = agg[tday]
+        row.pop("_first_ts")
+        row.pop("_last_ts")
+        out.append(row)
+    return out
+
+
+def _overlay_live_daily(
+    store: BarStore, rows: list[dict[str, Any]], symbol: str, tz_name: str
+) -> list[dict[str, Any]]:
+    """期貨日線：用最近幾天的 1m（含夜盤）重算全時段日 K，覆蓋完整的日子並補上成形中的那一根。"""
+    end_ms = int(time.time() * 1000)
+    # 16 天窗口：要蓋過週末與最長假期（春節），才抓得到成形中交易日的夜盤起點
+    minutes = store.get_1m(symbol, end_ms=end_ms, start_ms=end_ms - 16 * 86_400_000)
+    if not minutes:
+        return rows
+    live = daily_from_1m(minutes, tz_name)
+    if not live:
+        return rows
+    by_date = {r["date"]: r for r in rows}
+    newest = live[-1]["date"]  # 最後一個交易日＝目前成形中的日 K（盤中或夜盤）
+    for b in live:
+        complete = b["day_bars"] >= FUTURES_DAY_MIN_BARS and b["night_bars"] >= FUTURES_NIGHT_MIN_BARS
+        if not complete and b["date"] != newest:
+            continue  # 舊日 1m 不完整 → 保留原本那根日 K（FinMind 日盤）
+        by_date[b["date"]] = {
+            "date": b["date"],
+            "open": b["open"],
+            "high": b["high"],
+            "low": b["low"],
+            "close": b["close"],
+            "volume": b["volume"],
+            "source": "SHIOAJI",
+        }
+    return [by_date[k] for k in sorted(by_date)]
+
+
 def _daily_bucket_key(day: date, n: int, unit: str) -> date:
     if unit == "w":
         iso = day.isocalendar()
@@ -386,6 +530,8 @@ def get_bars(
 
     if unit in ("d", "w", "M"):
         rows = store.get_1d(symbol)
+        if is_futures_continuous(symbol):
+            rows = _overlay_live_daily(store, rows, symbol, tz_name)  # 期貨：1m 全時段（含夜盤）＋成形中的日 K
         bars = _aggregate_daily(rows, timeframe, tz_name)
         if before_ms is not None:
             bars = [b for b in bars if b["time"] < before_ms]

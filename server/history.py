@@ -2,6 +2,7 @@
 
 用法：
   python -m server.history daily --symbols TXFR1 MXFR1 TMFR1
+  python -m server.history daily-1m --symbols TXFR1 MXFR1 TMFR1   # 用 1m 重算期貨全時段日 K（不吃流量）
   python -m server.history m1 --symbols TXFR1 --days 365
   python -m server.history usage
 """
@@ -19,6 +20,7 @@ from zoneinfo import ZoneInfo
 
 from server import binance_client, finmind_client, shioaji_client
 from server.bars import BarStore, parse_timeframe
+from server.bars import FUTURES_DAY_MIN_BARS, FUTURES_NIGHT_MIN_BARS, daily_from_1m
 from server.instruments import Instruments
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -32,9 +34,11 @@ DAILY_START = "2018-01-01"
 CHUNK_DAYS_1D = 730
 CHUNK_DAYS_1M = 30
 SLEEP_BETWEEN_KBARS = 1.5
-USAGE_MIN_REMAINING = 300 * 1024 * 1024
+# 永豐流量每月 500MB；留 100MB 緩衝給日常 1m 增量，其餘才拿去往前補歷史
+USAGE_MIN_REMAINING = 100 * 1024 * 1024
 MAX_KBARS_PER_RUN = 40
 DEFAULT_M1_DAYS = 30
+SHIOAJI_DAILY_SOURCE = "SHIOAJI"  # 由永豐 1m（全時段）聚合出來的日 K
 
 
 # ---------------------------------------------------------------------------
@@ -169,8 +173,58 @@ def fetch_daily(store: BarStore, instr: Instruments, symbol: str, start_date: st
         result = stock_daily_from_rows(_fetch_daily_raw("TaiwanStockPrice", symbol, start, end))
     else:
         raise ValueError(f"不支援日線回補的商品 {symbol}")
+    # 期貨：已由永豐 1m 聚合出全時段日 K 的日子（source=SHIOAJI）不讓 FinMind 的日盤資料蓋回去
+    shioaji_days = {
+        r["date"] for r in store.get_1d(symbol) if r.get("source") == SHIOAJI_DAILY_SOURCE
+    }
+    if shioaji_days:
+        result = [r for r in result if r["date"] not in shioaji_days]
     store.upsert_1d(symbol, result)
     return len(result)
+
+
+def derive_daily_from_1m(store: BarStore, symbol: str, tz_name: str = "Asia/Taipei") -> int:
+    """用永豐 1m（夜盤 15:00~05:00 ＋ 日盤 08:45~13:45）聚合期貨「全時段」日 K，寫入 bars_1d（source=SHIOAJI）。
+
+    夜盤、日盤 1m 都完整的交易日直接寫；日盤 1m 有缺（kbars 源資料缺分鐘）但夜盤完整的日子，
+    用「夜盤 1m 的開高低＋FinMind 日盤的收/高/低」互補（補不到的才留給 FinMind 日盤）。回傳寫入筆數。
+    """
+    rows = store.get_1m(symbol)
+    if not rows:
+        return 0
+    existing = {r["date"]: r for r in store.get_1d(symbol)}
+    out: list[dict[str, Any]] = []
+    for b in daily_from_1m(rows, tz_name):
+        night_ok = b["night_bars"] >= FUTURES_NIGHT_MIN_BARS
+        if b["day_bars"] >= FUTURES_DAY_MIN_BARS and night_ok:
+            out.append(
+                {
+                    "date": b["date"],
+                    "open": b["open"],
+                    "high": b["high"],
+                    "low": b["low"],
+                    "close": b["close"],
+                    "volume": b["volume"],
+                    "source": SHIOAJI_DAILY_SOURCE,
+                }
+            )
+            continue
+        fm = existing.get(b["date"])
+        if not night_ok or fm is None or fm.get("source") == SHIOAJI_DAILY_SOURCE:
+            continue
+        out.append(
+            {
+                "date": b["date"],
+                "open": b["open"],
+                "high": max(b["high"], float(fm["high"])),
+                "low": min(b["low"], float(fm["low"])),
+                "close": float(fm["close"]),
+                "volume": b["volume"] + int(fm.get("volume") or 0),
+                "source": SHIOAJI_DAILY_SOURCE,
+            }
+        )
+    store.upsert_1d(symbol, out)
+    return len(out)
 
 
 # ---------------------------------------------------------------------------
@@ -193,18 +247,26 @@ def backfill_1m(
     days: int = 365,
     max_requests: int = MAX_KBARS_PER_RUN,
     verbose: bool = True,
+    min_remaining: int = USAGE_MIN_REMAINING,
 ) -> dict[str, Any]:
-    """用永豐 kbars 補齊近 days 天的 1m（分段 ≤30 天、每次間隔 1.5 秒、含流量保護）。"""
+    """用永豐 kbars 補齊近 days 天的 1m（分段 ≤30 天、每次間隔 1.5 秒、含流量保護）。
+
+    缺的日期由新到舊分塊抓：先確保最近的資料連續，再往更早探；
+    某段回空就代表 kbars 沒有更早的資料，記下 meta kbars_earliest:<symbol> 之後不再重複探測。
+    """
     if not shioaji_client.is_ready():
         raise RuntimeError("永豐尚未登入")
     today = datetime.now(TAIPEI).date()
     start_day = today - timedelta(days=days)
+    earliest_meta = store.meta_get(f"kbars_earliest:{symbol}")
+    if earliest_meta:
+        start_day = max(start_day, date.fromisoformat(earliest_meta))
     fetched = store.fetched_days(symbol, "1m")
     missing = [d for d in _days_between(start_day, today) if d.isoformat() not in fetched]
     if not missing:
         return {"requests": 0, "bars": 0, "days": 0}
     usage = shioaji_client.usage()
-    if usage["remaining_bytes"] < USAGE_MIN_REMAINING:
+    if usage["remaining_bytes"] < min_remaining:
         raise RuntimeError(
             f"永豐流量剩餘 {usage['remaining_bytes'] / 1024 / 1024:.1f}MB，低於保護值，停止回補"
         )
@@ -217,19 +279,50 @@ def backfill_1m(
             chunks.append((cur_start, cur_end))
             cur_start = cur_end = d
     chunks.append((cur_start, cur_end))
+    chunks.reverse()  # 由新到舊
 
     requests = 0
     bars = 0
     days_done = 0
-    for cs, ce in chunks[:max_requests]:
+    earliest_data: Optional[date] = None
+    for cs, ce in chunks:
+        if requests >= max_requests:
+            break
+        if requests > 0:
+            usage = shioaji_client.usage()
+            if usage["remaining_bytes"] < min_remaining:
+                if verbose:
+                    print(
+                        f"[1m] {symbol} 流量剩 {usage['remaining_bytes'] / 1024 / 1024:.1f}MB，停止回補",
+                        flush=True,
+                    )
+                break
         raw = shioaji_client.kbars(symbol, cs.isoformat(), ce.isoformat())
+        requests += 1
+        if not raw:
+            # 這段完全沒資料 → 永豐 kbars 更早的歷史沒有了，記下邊界（之後不再往更早探）
+            if earliest_data is None:
+                first_ts = store.first_ts_1m(symbol)
+                if first_ts is not None:
+                    earliest_data = datetime.fromtimestamp(first_ts / 1000, TAIPEI).date()
+            if earliest_data is not None:
+                store.meta_set(f"kbars_earliest:{symbol}", earliest_data.isoformat())
+            if verbose:
+                print(
+                    f"[1m] {symbol} {cs}~{ce}: 無資料"
+                    + (f"，最早可抓到 {earliest_data}" if earliest_data else ""),
+                    flush=True,
+                )
+            break
         rows = [(b["time"], b["open"], b["high"], b["low"], b["close"], b["volume"]) for b in raw]
         store.upsert_1m(symbol, rows)
         chunk_days = [d.isoformat() for d in _days_between(cs, ce)]
         store.mark_days(symbol, "1m", chunk_days)
-        requests += 1
         bars += len(rows)
         days_done += len(chunk_days)
+        first_day = datetime.fromtimestamp(raw[0]["time"] / 1000, TAIPEI).date()
+        if earliest_data is None or first_day < earliest_data:
+            earliest_data = first_day
         if verbose:
             print(
                 f"[1m] {symbol} {cs}~{ce}: {len(rows)} 根（第 {requests} 次請求）",
@@ -387,11 +480,17 @@ class HistoryFiller:
             break
 
         # 3) 盤後（>=16:40）日線增量（追蹤清單＋所有曾開過圖、DB 已有日線的永豐商品）；
+        #    期貨先用永豐 1m 重算全時段日 K（含夜盤，不花流量），今日已由 1m 產生就不叫 FinMind；
         #    FinMind 尚未發布今日日線時每小時重試，直到今日 K 棒入庫或 meta 判定完成
         slot = f"{today}:{now.hour}"
         if (now.hour, now.minute) >= (16, 40) and self._last_daily != slot:
             self._last_daily = slot
             for symbol in self._tracked("bars_1d"):
+                if symbol in FUTURES_DATA_ID:
+                    try:
+                        await asyncio.to_thread(derive_daily_from_1m, self.store, symbol)
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[history] {symbol} 日線(1m) 重算失敗: {exc}", flush=True)
                 rows = self.store.get_1d(symbol)
                 if rows and rows[-1]["date"] == today:
                     continue
@@ -400,7 +499,7 @@ class HistoryFiller:
                 except Exception as exc:  # noqa: BLE001
                     print(f"[history] {symbol} 日線更新失敗: {exc}", flush=True)
 
-        # 4) 清晨（05:05–08:00）1m 增量（補前一交易日）
+        # 4) 清晨（05:05–08:00）1m 增量（補前一交易日）；期貨順手用新 1m 重算全時段日 K
         if (5, 5) <= (now.hour, now.minute) <= (8, 0) and self._last_1m != today:
             self._last_1m = today
             if shioaji_client.is_ready():
@@ -409,6 +508,11 @@ class HistoryFiller:
                         await asyncio.to_thread(backfill_1m, self.store, symbol, 5, 3, False)
                     except Exception as exc:  # noqa: BLE001
                         print(f"[history] {symbol} 1m 增量失敗: {exc}", flush=True)
+                    if symbol in FUTURES_DATA_ID:
+                        try:
+                            await asyncio.to_thread(derive_daily_from_1m, self.store, symbol)
+                        except Exception as exc:  # noqa: BLE001
+                            print(f"[history] {symbol} 日線(1m) 重算失敗: {exc}", flush=True)
 
     def _tracked(self, table: str) -> list[str]:
         """背景更新對象：watchlist ∪ DB 已有資料的商品，僅永豐商品。"""
@@ -434,6 +538,17 @@ class HistoryFiller:
         now = datetime.now(TAIPEI)
         today = now.date()
         today_iso = today.isoformat()
+        if symbol in FUTURES_DATA_ID:
+            # 期貨日線以永豐 1m 全時段（含夜盤）為準：先用 1m 重算，今日已產生就不用再叫 FinMind
+            derive_daily_from_1m(self.store, symbol)
+            rows = self.store.get_1d(symbol)
+            if (
+                rows
+                and rows[-1]["date"] == today_iso
+                and rows[-1].get("source") == SHIOAJI_DAILY_SOURCE
+            ):
+                self.store.meta_set(key, today_iso)
+                return 0
         if force or self.store.meta_get(key) is None:
             n = fetch_daily(self.store, self.instr, symbol, DAILY_START, today_iso)
             self.store.meta_set(key, today_iso)
@@ -480,6 +595,14 @@ def main(argv: Optional[list[str]] = None) -> None:
     p_m1.add_argument("--symbols", nargs="+", required=True)
     p_m1.add_argument("--days", type=int, default=365)
     p_m1.add_argument("--max-requests", type=int, default=MAX_KBARS_PER_RUN)
+    p_m1.add_argument(
+        "--min-remaining",
+        type=int,
+        default=USAGE_MIN_REMAINING // (1024 * 1024),
+        help="永豐流量剩餘低於多少 MB 就停（預設 %(default)s）",
+    )
+    p_d1m = sub.add_parser("daily-1m", help="用永豐 1m（含夜盤）重算期貨全時段日線（不吃流量）")
+    p_d1m.add_argument("--symbols", nargs="+", default=DEFAULT_DAILY_SYMBOLS)
     sub.add_parser("usage", help="印出永豐 api.usage()")
     args = parser.parse_args(argv)
 
@@ -487,6 +610,12 @@ def main(argv: Optional[list[str]] = None) -> None:
     if args.cmd == "usage":
         shioaji_client.login()
         print(shioaji_client.usage())
+        return
+
+    if args.cmd == "daily-1m":
+        for symbol in args.symbols:
+            count = derive_daily_from_1m(store, symbol)
+            print(f"[daily-1m] {symbol}: 寫入 {count} 根全時段日 K")
         return
 
     instr = Instruments()
@@ -498,7 +627,13 @@ def main(argv: Optional[list[str]] = None) -> None:
     elif args.cmd == "m1":
         shioaji_client.login()
         for symbol in args.symbols:
-            res = backfill_1m(store, symbol, days=args.days, max_requests=args.max_requests)
+            res = backfill_1m(
+                store,
+                symbol,
+                days=args.days,
+                max_requests=args.max_requests,
+                min_remaining=args.min_remaining * 1024 * 1024,
+            )
             print(f"[1m] {symbol}: {res}")
 
 

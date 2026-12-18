@@ -66,6 +66,7 @@ class MarketHub:
         self._subs: set[Subscriber] = set()
         self._recent: dict[str, deque[dict[str, Any]]] = {}
         self._tf_state: dict[tuple[str, str], dict[str, Any]] = {}
+        self._tf_live_daily: dict[tuple[str, str], dict[str, Any]] = {}
         self._idle_tasks: dict[str, asyncio.Task[Any]] = {}
         self._upstream_active: set[str] = set()
         self._pending_upstream: set[str] = set()
@@ -142,8 +143,11 @@ class MarketHub:
                 n, unit = parse_timeframe(sub.timeframe)
             except ValueError:
                 continue
+            if unit == "d" and n == 1:
+                self._publish_live_daily(sub, symbol, bar)
+                continue
             if unit not in ("m", "h"):
-                continue  # 日線以上由 FinMind 補、盤後更新
+                continue  # 週/月線、非期貨日線由 FinMind 日線補、盤後更新
             tf_ms = n * (60_000 if unit == "m" else 3_600_000)
             key = (symbol, sub.timeframe)
             bucket = bar["time"] - bar["time"] % tf_ms
@@ -165,6 +169,34 @@ class MarketHub:
                     sub,
                     {"type": "bar", "symbol": symbol, "timeframe": sub.timeframe, "bar": merged, "closed": False},
                 )
+
+    def _publish_live_daily(self, sub: Subscriber, symbol: str, bar: dict[str, Any]) -> None:
+        """期貨 1d：把 1m（夜盤 15:00~05:00＋日盤 08:45~13:45）併入成形中的全時段日 K 推播。
+
+        跟 /bars 的即時聚合（bars.py::_overlay_live_daily）同一套規則；夜盤時段就開始長下一個交易日的日 K。
+        """
+        if not bars_mod.is_futures_continuous(symbol):
+            return  # 股票日線只有日盤，盤後由 FinMind 補
+        bucket = bars_mod.trading_day_start_ms(bar["time"])
+        key = (symbol, sub.timeframe)
+        state = self._tf_live_daily.get(key)
+        if state is None or bucket > state["time"]:
+            # 換交易日：先從 DB 補進這個交易日已收到的 1m（含前一晚 15:00 起的夜盤；16 天窗口蓋過週末/長假）
+            minutes: dict[int, dict[str, Any]] = {}
+            for ts, o, h, l, c, v in self.store.get_1m(
+                symbol, end_ms=bar["time"], start_ms=bucket - 16 * 86_400_000
+            ):
+                if bars_mod.trading_day_start_ms(ts) == bucket:
+                    minutes[ts] = {"time": ts, "open": o, "high": h, "low": l, "close": c, "volume": v}
+            state = {"time": bucket, "minutes": minutes}
+            self._tf_live_daily[key] = state
+        state["minutes"][bar["time"]] = dict(bar)
+        merged = merge_minutes(state["minutes"], bucket)
+        if merged is not None:
+            self._put(
+                sub,
+                {"type": "bar", "symbol": symbol, "timeframe": sub.timeframe, "bar": merged, "closed": False},
+            )
 
     # --- 訂閱者 / 上游 ref-count --------------------------------------------
 
