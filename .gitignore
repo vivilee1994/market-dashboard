@@ -1,15 +1,25 @@
+# secrets
 .env
+.env.*
+!.env.example
+
+# python
 .venv/
 __pycache__/
 *.pyc
+
+# runtime data & logs (never commit market data / your drawings)
+/data/
 shioaji.log
+
+# local datasets (large market-data CSVs)
+Brownie_TXF_1m_Dataset_*/
+
+# editors / OS
 .DS_Store
 .vscode/
-data/*.db
-data/*.db-wal
-data/*.db-shm
-data/binance_symbols.json
-data/app_state.json
-data/app_state.json.tmp
+
+# frontend
 node_modules/
 frontend/dist/
+

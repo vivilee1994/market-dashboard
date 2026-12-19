@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-Hant">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>看盤 — TXFR1</title>
+    <title>TradingView</title>
     <style>
       html,
       body {
@@ -18,6 +18,13 @@
         width: 100vw;
         height: 100vh;
         height: 100dvh;
+      }
+      /* Mobile: keep the input font-size >= 16px, otherwise iOS Safari zooms the page on
+         focus and the zoom closes the timeframe dropdown. */
+      @media (pointer: coarse) {
+        .tcw-tf-custom-input {
+          font-size: 16px !important;
+        }
       }
     </style>
   </head>

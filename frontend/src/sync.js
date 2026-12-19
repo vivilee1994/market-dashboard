@@ -4,6 +4,7 @@
  * 伺服器文件（key -> {value, rev, updatedAt, by}），整份最後寫入者贏：
  * - symbol:<SYMBOL> 每檔商品的畫布狀態（= widget.captureLayout() 去掉 symbol/timeframe/theme/settings）
  * - settings        全域 Chart Settings（= widget.getSettings()）
+ * - drawingStyle    全域繪圖樣式（= chart.getDrawingStyle()，新畫圖的預設顏色/線寬/線型）
  * - layout:<id>     具名版面（SavedLayout）
  * - kv:<localStorage key>  其他外觀/收藏/模板/watchlist（下次載入生效）
  *
@@ -12,6 +13,7 @@
 
 const SYMBOL_PREFIX = 'symbol:'
 const SETTINGS_KEY = 'settings'
+const DRAWING_STYLE_KEY = 'drawingStyle'
 const LAYOUT_PREFIX = 'layout:'
 const KV_PREFIX = 'kv:'
 const CACHE_PREFIX = 'mkd:state:'
@@ -24,6 +26,7 @@ const WS_RETRY_MIN_MS = 1000
 const WS_RETRY_MAX_MS = 15000
 const SNAPSHOT_TIMEOUT_MS = 2500
 const MIRROR_POLL_MS = 1000
+const STYLE_POLL_MS = 1000
 const PING_MS = 25000
 
 /** 由 widget 寫進 localStorage、需要跨裝置鏡像的外觀/收藏/模板（下次載入生效）。 */
@@ -35,11 +38,12 @@ export const MIRRORED_LOCAL_KEYS = [
   'tcw:indicator-defaults',
   'tcw:indicator-favorites',
   'tcw:watchlists',
-  'tcw:dock',
+  'tcw:dockWidth',
   'tcw:tf-favorites',
   'tcw:tf-custom',
-  'tcw:grid-layouts',
-  'tcw:recent',
+  'tcw:recentCommands',
+  'tcw:favoritesBar',
+  'tcw:chart-templates',
   'tcw:tape',
 ]
 
@@ -723,15 +727,83 @@ export function attachStateSync(widget, sync) {
     sync.put(SETTINGS_KEY, widget.getSettings(), { immediate: true })
   }
 
+  // --- 全域繪圖樣式（新畫圖的預設顏色/線寬/線型） ---------------------------
+
+  let applyingStyle = false
+  let lastStyle = null
+
+  function readStyle() {
+    try {
+      return chart.getDrawingStyle?.() ?? null
+    } catch {
+      return null
+    }
+  }
+
+  function applyDrawingStyle(value, stamp) {
+    if (!value || typeof value !== 'object') return
+    applyingStyle = true
+    try {
+      chart.setDrawingStyle(value)
+    } catch (err) {
+      console.warn('[sync] setDrawingStyle failed', err)
+    } finally {
+      applyingStyle = false
+      lastStyle = readStyle()
+    }
+    writeCache(DRAWING_STYLE_KEY, value, stamp)
+  }
+
+  function captureStyle(immediate = false) {
+    if (applyingStyle) return
+    const style = readStyle()
+    if (!style || sameJson(style, lastStyle)) return
+    lastStyle = style
+    writeCache(DRAWING_STYLE_KEY, style)
+    sync.put(DRAWING_STYLE_KEY, style, { immediate })
+  }
+
+  // setDrawingStyle 只改記憶體（不發 stateChange），所以用輪詢比對
+  if (typeof window !== 'undefined') setInterval(() => captureStyle(false), STYLE_POLL_MS)
+
+  sync.onRemote(DRAWING_STYLE_KEY, (change) => {
+    if (change.deleted) return
+    applyDrawingStyle(change.value, change.updatedAt)
+  })
+
+  const serverStyle = sync.get(DRAWING_STYLE_KEY)
+  const localStyle = readCache(DRAWING_STYLE_KEY)
+  if (
+    localStyle &&
+    localStyle.value &&
+    (!serverStyle || (localStyle.t || 0) > (serverStyle.updatedAt || 0))
+  ) {
+    applyDrawingStyle(localStyle.value, localStyle.t)
+    if (!serverStyle || !sameJson(serverStyle.value, localStyle.value)) {
+      sync.put(DRAWING_STYLE_KEY, localStyle.value, { immediate: true })
+    }
+  } else if (serverStyle && serverStyle.value) {
+    applyDrawingStyle(serverStyle.value, serverStyle.updatedAt)
+  } else {
+    lastStyle = readStyle()
+    if (lastStyle) sync.put(DRAWING_STYLE_KEY, lastStyle, { immediate: true })
+  }
+
   // --- 啟動 ---------------------------------------------------------------
 
   watchSymbol(state.symbol)
   scheduleReadyFallback()
 
   if (typeof window !== 'undefined') {
-    window.addEventListener('pagehide', () => flush())
+    window.addEventListener('pagehide', () => {
+      captureStyle(true)
+      flush()
+    })
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') flush()
+      if (document.visibilityState === 'hidden') {
+        captureStyle(true)
+        flush()
+      }
     })
   }
 

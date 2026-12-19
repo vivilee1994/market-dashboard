@@ -313,6 +313,64 @@ def is_futures_continuous(symbol: str) -> bool:
     return s.endswith("R1") or s.endswith("R2")
 
 
+# 實際 1m bar 的時段邊界（含頭尾）：日盤 08:45~13:44、夜盤 15:00~隔日 04:59
+_FUT_DAY_FIRST_MIN = 8 * 60 + 45
+_FUT_DAY_LAST_MIN = 13 * 60 + 44
+_FUT_NIGHT_LAST_MIN = 4 * 60 + 59
+
+
+def is_futures_session_minute(ts_ms: int, tz_name: str = "Asia/Taipei") -> bool:
+    """1m bar 起始時間是否落在台指期交易時段。
+
+    日盤 08:45~13:44（週一~五）、夜盤 15:00~隔日 04:59（週一~五晚上、週二~六凌晨）。
+    """
+    local = datetime.fromtimestamp(ts_ms / 1000, ZoneInfo(tz_name))
+    hm = local.hour * 60 + local.minute
+    wd = local.weekday()  # 0=週一 … 5=週六
+    if _FUT_DAY_FIRST_MIN <= hm <= _FUT_DAY_LAST_MIN:
+        return wd <= 4
+    if hm >= _FUT_NIGHT_START_MIN:
+        return wd <= 4
+    if hm <= _FUT_NIGHT_LAST_MIN:
+        return 1 <= wd <= 5  # 週二~週六凌晨（前一晚的夜盤）
+    return False
+
+
+def missing_minutes(
+    store: "BarStore",
+    symbol: str,
+    start_ms: int,
+    end_ms: int,
+    tz_name: str = "Asia/Taipei",
+    grace_ms: int = 60_000,
+) -> list[int]:
+    """[start_ms, end_ms] 之間，期貨交易時段內 DB 缺少的 1m 分鐘（起始 ts，升冪；休市時段不算缺）。
+
+    只算「已經收完」的分鐘（再多留 grace_ms 緩衝）：還在成形中的當下這分鐘不算，
+    否則盤中會一直被判定缺 1 分鐘而重複去抓 kbars。
+    """
+    have = {r[0] // 60_000 for r in store.get_1m(symbol, end_ms=end_ms, start_ms=start_ms)}
+    first = start_ms - start_ms % 60_000
+    last = end_ms - 60_000 - grace_ms  # 這之後的分鐘還沒收完，不算缺
+    return [
+        ts
+        for ts in range(first, last + 1, 60_000)
+        if ts // 60_000 not in have and is_futures_session_minute(ts, tz_name)
+    ]
+
+
+def missing_minute_count(
+    store: "BarStore",
+    symbol: str,
+    start_ms: int,
+    end_ms: int,
+    tz_name: str = "Asia/Taipei",
+    grace_ms: int = 60_000,
+) -> int:
+    """missing_minutes 的數量版（只關心有沒有缺口時用）。"""
+    return len(missing_minutes(store, symbol, start_ms, end_ms, tz_name, grace_ms))
+
+
 def _trading_day_of(ts_ms: int, tz_name: str = "Asia/Taipei") -> tuple[date, bool]:
     """1m bar 的起始時間 → (所屬期貨交易日, 是否日盤 bar)。
 
@@ -512,12 +570,17 @@ def get_bars(
         elif start_ms is not None:
             lower = start_ms
         q_lower = max(lower, start_ms) if (lower is not None and start_ms is not None) else (lower if lower is not None else start_ms)
-        rows = store.get_1m(symbol, end_ms=end_ts, start_ms=q_lower)
-        bars = _aggregate_1m(rows, tf_ms)
-        # 若視窗估太小導致不足 countBack，且更早還有資料 → 重抓全部
-        if count_back and count_back > 0 and len(bars) < count_back and lower is not None and start_ms is None:
-            rows = store.get_1m(symbol, end_ms=end_ts)
+        while True:
+            rows = store.get_1m(symbol, end_ms=end_ts, start_ms=q_lower)
             bars = _aggregate_1m(rows, tf_ms)
+            # 若視窗估太小導致不足 countBack → 視窗往回加倍重查（不再整表全載）
+            if not (count_back and count_back > 0 and len(bars) < count_back and start_ms is None):
+                break
+            first_ts = store.first_ts_1m(symbol)
+            if first_ts is None or q_lower is None or q_lower <= first_ts:
+                break
+            step = max(count_back * tf_ms * 4, tf_ms * 4)
+            q_lower = max(first_ts, q_lower - max(step, end_ts - q_lower))
         if before_ms is not None:
             bars = [b for b in bars if b["time"] < before_ms]
         if start_ms is not None:

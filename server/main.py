@@ -229,7 +229,27 @@ class MarketHub:
         if any(s.symbol == symbol for s in self._subs):
             return
         self._idle_tasks.pop(symbol, None)
+        if symbol in self.record_symbols():
+            return  # 持續錄影的商品：圖表關掉也不退訂，1m K 才不會斷層
         await self._stop_upstream(symbol)
+
+    def record_symbols(self) -> list[str]:
+        """不管有沒有開圖都持續收 tick 的永豐期貨連續合約（台指期大／小／微台等）。
+
+        1m K 只用 tick 組；若最後一個圖表關掉 45 秒就退訂，那段時間的分鐘會整段從缺（圖上變斷層）。
+        這裡把追蹤清單（watchlist）裡的永豐商品＋預設日線期貨取期貨連續合約當長期訂閱對象。
+        """
+        out: set[str] = set(DEFAULT_DAILY_SYMBOLS)
+        out.update(s for s, src in self.store.watchlist() if src == "shioaji")
+        return sorted(
+            s for s in out if self.instr.source(s) == "shioaji" and bars_mod.is_futures_continuous(s)
+        )
+
+    def start_recording(self) -> None:
+        """啟動時就訂閱要持續錄 1m 的期貨（不依賴有沒有開圖；永豐尚未登入時排入 pending）。"""
+        for symbol in self.record_symbols():
+            if symbol not in self._upstream_active and symbol not in self._pending_upstream:
+                self._ensure_upstream(symbol)
 
     def request_history(self, symbol: str, timeframe: str, days: Optional[int] = None) -> None:
         if self.filler is not None:
@@ -343,6 +363,7 @@ async def lifespan(app: FastAPI):
         store.watch(symbol, "shioaji")
         filler.request(symbol, "1d")
         filler.request(symbol, "1m")
+    hub.start_recording()  # 台指期大／小／微台持續訂閱 tick，沒開圖也照樣組 1m K
     app.state.hub = hub
     app.state.store = store
     app.state.state_store = StateStore(STATE_PATH)

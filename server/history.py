@@ -4,6 +4,7 @@
   python -m server.history daily --symbols TXFR1 MXFR1 TMFR1
   python -m server.history daily-1m --symbols TXFR1 MXFR1 TMFR1   # 用 1m 重算期貨全時段日 K（不吃流量）
   python -m server.history m1 --symbols TXFR1 --days 365
+  python -m server.history repair --symbols TXFR1 --days 2   # 重抓最近 N 天 1m 補缺分鐘（會用流量）
   python -m server.history usage
 """
 
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import threading
 import time
 from datetime import date, datetime, timedelta
@@ -20,7 +22,14 @@ from zoneinfo import ZoneInfo
 
 from server import binance_client, finmind_client, shioaji_client
 from server.bars import BarStore, parse_timeframe
-from server.bars import FUTURES_DAY_MIN_BARS, FUTURES_NIGHT_MIN_BARS, daily_from_1m
+from server.bars import (
+    FUTURES_DAY_MIN_BARS,
+    FUTURES_NIGHT_MIN_BARS,
+    daily_from_1m,
+    is_futures_continuous,
+    missing_minute_count,
+    missing_minutes,
+)
 from server.instruments import Instruments
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,7 +47,12 @@ SLEEP_BETWEEN_KBARS = 1.5
 USAGE_MIN_REMAINING = 100 * 1024 * 1024
 MAX_KBARS_PER_RUN = 40
 DEFAULT_M1_DAYS = 30
+REPAIR_1M_DAYS = 2  # 即時 tick 漏掉的分鐘，用最近 N 天的 kbars 補
+REPAIR_1M_MIN_MISSING = 3  # 近 N 個交易日時段內至少缺這麼多「已收完」的分鐘才去補
+REPAIR_1M_COOLDOWN_SECONDS = 600  # 同一商品兩次補缺至少間隔（避免每次開圖都花永豐流量）
+REPAIR_1M_STUCK_COOLDOWN_SECONDS = 6 * 3600  # kbars 也沒有那些分鐘（冷門時段無成交）→ 6 小時內不再試
 SHIOAJI_DAILY_SOURCE = "SHIOAJI"  # 由永豐 1m（全時段）聚合出來的日 K
+DERIVE_RECENT_DAYS = 30  # 排程重算日 K 只看近 N 天 1m，避免每晚全表掃 190 萬列
 
 
 # ---------------------------------------------------------------------------
@@ -183,13 +197,20 @@ def fetch_daily(store: BarStore, instr: Instruments, symbol: str, start_date: st
     return len(result)
 
 
-def derive_daily_from_1m(store: BarStore, symbol: str, tz_name: str = "Asia/Taipei") -> int:
+def derive_daily_from_1m(
+    store: BarStore, symbol: str, tz_name: str = "Asia/Taipei", since_days: Optional[int] = None
+) -> int:
     """用永豐 1m（夜盤 15:00~05:00 ＋ 日盤 08:45~13:45）聚合期貨「全時段」日 K，寫入 bars_1d（source=SHIOAJI）。
 
     夜盤、日盤 1m 都完整的交易日直接寫；日盤 1m 有缺（kbars 源資料缺分鐘）但夜盤完整的日子，
-    用「夜盤 1m 的開高低＋FinMind 日盤的收/高/低」互補（補不到的才留給 FinMind 日盤）。回傳寫入筆數。
+    用「夜盤 1m 的開高低＋FinMind 日盤的收/高/低」互補（補不到的才留給 FinMind 日盤）。
+    since_days 有給時只讀近 N 天 1m（從台北時間 0 點切，邊界那天夜盤根數不足會自動跳過）；回傳寫入筆數。
     """
-    rows = store.get_1m(symbol)
+    start_ms = None
+    if since_days is not None:
+        start_day = datetime.now(TAIPEI).date() - timedelta(days=since_days)
+        start_ms = int(datetime(start_day.year, start_day.month, start_day.day, tzinfo=TAIPEI).timestamp() * 1000)
+    rows = store.get_1m(symbol, start_ms=start_ms)
     if not rows:
         return 0
     existing = {r["date"]: r for r in store.get_1d(symbol)}
@@ -338,6 +359,33 @@ def backfill_1m(
     return {"requests": requests, "bars": bars, "days": days_done, "usage": usage_after}
 
 
+def repair_1m(
+    store: BarStore,
+    symbol: str,
+    days: int = REPAIR_1M_DAYS,
+    min_remaining: int = USAGE_MIN_REMAINING,
+) -> int:
+    """強制重抓最近 days 天的 1m（不看 fetched_days、也不更新 fetched_days），補回缺的分鐘。
+
+    即時 1m 只由「訂閱中 + 伺服器醒著」的 tick 組出來，睡眠／斷線／沒開圖的分鐘會從缺；
+    永豐 kbars 有交易所完整資料，upsert 後缺口就補平。回傳寫入根數。
+    """
+    if not shioaji_client.is_ready():
+        raise RuntimeError("永豐尚未登入")
+    usage = shioaji_client.usage()
+    if usage["remaining_bytes"] < min_remaining:
+        return 0
+    today = datetime.now(TAIPEI).date()
+    start_day = today - timedelta(days=days)
+    raw = shioaji_client.kbars(symbol, start_day.isoformat(), today.isoformat())
+    if not raw:
+        return 0
+    rows = [(b["time"], b["open"], b["high"], b["low"], b["close"], b["volume"]) for b in raw]
+    store.upsert_1m(symbol, rows)
+    store.log_usage(f"repair_1m:{symbol}", shioaji_client.usage(), f"days={days} bars={len(rows)}")
+    return len(rows)
+
+
 # ---------------------------------------------------------------------------
 # 排程器（server 內的背景任務）
 # ---------------------------------------------------------------------------
@@ -391,18 +439,68 @@ class HistoryFiller:
         """同步版 request（/bars 用）：缺歷史就立刻補，讓第一次開啟的商品不會空白。
 
         日線走 FinMind（不花永豐流量）；分鐘線走永豐 kbars（30 天 1 次請求，含流量保護）。
+        另外會檢查最近幾天 1m 有沒有漏掉的分鐘（睡眠／斷線／沒開圖），有就從 kbars 補回（有冷卻）。
         回傳是否有真的去補。
         """
+        did = False
         with self._ensure_lock:
             plan = self._plan(symbol, timeframe, days)
-            if plan is None or self.instr.source(symbol) != "shioaji":
-                return False
+            if plan is not None and self.instr.source(symbol) == "shioaji":
+                try:
+                    self._run_job(symbol, timeframe, plan[1])
+                    did = True
+                except Exception as exc:  # noqa: BLE001 — 補不到就讓排程器稍後重試
+                    print(f"[history] {symbol} {timeframe} 即時回補失敗: {exc}", flush=True)
             try:
-                self._run_job(symbol, timeframe, plan[1])
-                return True
-            except Exception as exc:  # noqa: BLE001 — 補不到就讓排程器稍後重試
-                print(f"[history] {symbol} {timeframe} 即時回補失敗: {exc}", flush=True)
-                return False
+                if self.repair_recent_1m(symbol):
+                    did = True
+            except Exception as exc:  # noqa: BLE001 — 補缺失敗不影響看盤
+                print(f"[history] {symbol} 1m 補缺失敗: {exc}", flush=True)
+        return did
+
+    def repair_recent_1m(self, symbol: str, force: bool = False) -> int:
+        """最近 REPAIR_1M_DAYS 天的交易時段若有缺 1m 分鐘，就用永豐 kbars 重抓補回。
+
+        只處理期貨連續合約（有日盤＋夜盤時段可判斷缺分鐘）；缺不到 REPAIR_1M_MIN_MISSING 分鐘不補；
+        同一商品有冷卻時間，kbars 也補不到（冷門時段無成交、休市日）則拉長冷卻，避免一直花流量。
+        kbars 本身也沒有的分鐘記在 meta（repair_1m_absent）裡，之後不再算它缺，免得反覆重抓。
+        force=True 時忽略冷卻（清晨排程用）。
+        """
+        if not is_futures_continuous(symbol) or self.instr.source(symbol) != "shioaji":
+            return 0
+        if not shioaji_client.is_ready():
+            return 0
+        now_ts = datetime.now(TAIPEI).timestamp()
+        now_ms = int(now_ts * 1000)
+        start_ms = now_ms - REPAIR_1M_DAYS * 86_400_000
+        absent_key = f"repair_1m_absent:{symbol}"
+        absent = set(json.loads(self.store.meta_get(absent_key) or "[]"))
+        missing = [ts for ts in missing_minutes(self.store, symbol, start_ms, now_ms) if ts not in absent]
+        if len(missing) < REPAIR_1M_MIN_MISSING:
+            return 0
+        key = f"repair_1m_next_at:{symbol}"
+        next_at = self.store.meta_get(key)
+        if not force and next_at is not None and now_ts < float(next_at):
+            return 0
+        stored = 0
+        still = missing
+        try:
+            stored = repair_1m(self.store, symbol, days=REPAIR_1M_DAYS)
+            have = {r[0] for r in self.store.get_1m(symbol, end_ms=now_ms, start_ms=start_ms)}
+            still = [ts for ts in missing if ts not in have]
+        finally:
+            wait = REPAIR_1M_COOLDOWN_SECONDS if len(still) < len(missing) else REPAIR_1M_STUCK_COOLDOWN_SECONDS
+            self.store.meta_set(key, str(int(now_ts + wait)))
+            if still and stored:  # kbars 有回資料、這些分鐘還是沒有 → 上游本來就沒那根
+                keep = now_ms - 30 * 86_400_000
+                absent = {ts for ts in absent | set(still) if ts >= keep}
+                self.store.meta_set(absent_key, json.dumps(sorted(absent)))
+        print(
+            f"[1m] {symbol} 補缺：缺 {len(missing)} 分鐘 → kbars 重抓 {stored} 根 → "
+            f"還缺 {len(still)} 分鐘" + ("（上游也沒有，已記入忽略清單）" if still and stored else ""),
+            flush=True,
+        )
+        return stored
 
     def request(self, symbol: str, timeframe: str, days: Optional[int] = None) -> None:
         """由 /bars 或 WS 連線呼叫（必須在 event loop 執行緒）。"""
@@ -488,7 +586,9 @@ class HistoryFiller:
             for symbol in self._tracked("bars_1d"):
                 if symbol in FUTURES_DATA_ID:
                     try:
-                        await asyncio.to_thread(derive_daily_from_1m, self.store, symbol)
+                        await asyncio.to_thread(
+                            derive_daily_from_1m, self.store, symbol, since_days=DERIVE_RECENT_DAYS
+                        )
                     except Exception as exc:  # noqa: BLE001
                         print(f"[history] {symbol} 日線(1m) 重算失敗: {exc}", flush=True)
                 rows = self.store.get_1d(symbol)
@@ -508,9 +608,16 @@ class HistoryFiller:
                         await asyncio.to_thread(backfill_1m, self.store, symbol, 5, 3, False)
                     except Exception as exc:  # noqa: BLE001
                         print(f"[history] {symbol} 1m 增量失敗: {exc}", flush=True)
+                    # 夜盤剛結束（05:00）：把睡眠／斷線／沒開圖漏掉的分鐘用 kbars 補平
+                    try:
+                        await asyncio.to_thread(self.repair_recent_1m, symbol, True)
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[history] {symbol} 1m 補缺失敗: {exc}", flush=True)
                     if symbol in FUTURES_DATA_ID:
                         try:
-                            await asyncio.to_thread(derive_daily_from_1m, self.store, symbol)
+                            await asyncio.to_thread(
+                                derive_daily_from_1m, self.store, symbol, since_days=DERIVE_RECENT_DAYS
+                            )
                         except Exception as exc:  # noqa: BLE001
                             print(f"[history] {symbol} 日線(1m) 重算失敗: {exc}", flush=True)
 
@@ -540,7 +647,7 @@ class HistoryFiller:
         today_iso = today.isoformat()
         if symbol in FUTURES_DATA_ID:
             # 期貨日線以永豐 1m 全時段（含夜盤）為準：先用 1m 重算，今日已產生就不用再叫 FinMind
-            derive_daily_from_1m(self.store, symbol)
+            derive_daily_from_1m(self.store, symbol, since_days=DERIVE_RECENT_DAYS)
             rows = self.store.get_1d(symbol)
             if (
                 rows
@@ -603,6 +710,9 @@ def main(argv: Optional[list[str]] = None) -> None:
     )
     p_d1m = sub.add_parser("daily-1m", help="用永豐 1m（含夜盤）重算期貨全時段日線（不吃流量）")
     p_d1m.add_argument("--symbols", nargs="+", default=DEFAULT_DAILY_SYMBOLS)
+    p_repair = sub.add_parser("repair", help="重抓最近 N 天 1m 補缺分鐘（不看 fetched_days，會用流量）")
+    p_repair.add_argument("--symbols", nargs="+", default=DEFAULT_DAILY_SYMBOLS)
+    p_repair.add_argument("--days", type=int, default=REPAIR_1M_DAYS)
     sub.add_parser("usage", help="印出永豐 api.usage()")
     args = parser.parse_args(argv)
 
@@ -635,6 +745,11 @@ def main(argv: Optional[list[str]] = None) -> None:
                 min_remaining=args.min_remaining * 1024 * 1024,
             )
             print(f"[1m] {symbol}: {res}")
+    elif args.cmd == "repair":
+        shioaji_client.login()
+        for symbol in args.symbols:
+            count = repair_1m(store, symbol, days=args.days)
+            print(f"[repair] {symbol}: 最近 {args.days} 天重抓寫入 {count} 根")
 
 
 if __name__ == "__main__":

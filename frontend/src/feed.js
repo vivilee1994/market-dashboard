@@ -1,8 +1,8 @@
 /**
- * 多商品 DataFeed：
- * - 歷史 K：後端 /bars（SQLite 快取 + 伺服器端多週期聚合），支援 pagesBack 分頁
- * - 即時 K：/ws/market?symbol=&timeframe= 推播 {type:'bar', bar, closed}
- * - 商品資訊：/symbol、/search
+ * Multi-symbol DataFeed:
+ * - History bars: backend /bars (SQLite cache + server-side multi-timeframe aggregation), pagesBack supported
+ * - Live bars: /ws/market?symbol=&timeframe= pushes {type:'bar', bar, closed}
+ * - Symbol info: /symbol, /search
  */
 
 const TIMEFRAMES = [
@@ -111,14 +111,14 @@ export class MarketFeed {
         return
       }
       if (msg.type === 'status') {
-        if (msg.status === 'error') on.error(msg.message || '後端錯誤')
+        if (msg.status === 'error') on.error(msg.message || 'Server error')
         return
       }
       if (msg.type === 'bar' && msg.symbol === symbol && msg.timeframe === timeframe) {
         on.bar(normalizeBar(msg.bar), Boolean(msg.closed))
       }
     }
-    ws.onerror = () => on.error('WebSocket 連線錯誤')
+    ws.onerror = () => on.error('WebSocket connection error')
     ws.onclose = () => on.connection('disconnected')
     return () => {
       ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null
